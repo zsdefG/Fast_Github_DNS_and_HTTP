@@ -32,7 +32,9 @@ import socket
 import struct
 import sys
 import threading
+import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,10 +44,54 @@ import hosts_accel
 
 MAX_BODY = 8_000_000  # HTTP 代理请求体上限
 
+# GitHub 官方 IP 补充池（健康检测会筛掉当前不通的，只作候选）
+IP_POOL = {
+    "github.com": ["140.82.114.4", "140.82.112.4", "140.82.113.4", "20.205.243.166"],
+    "api.github.com": ["140.82.114.6", "140.82.112.6", "20.205.243.168"],
+    "codeload.github.com": ["140.82.114.9", "140.82.112.9", "20.205.243.165"],
+    "githubapp.com": ["140.82.114.30", "140.82.113.30"],
+    "collector.github.com": ["140.82.113.22", "140.82.114.22"],
+    "education.github.com": ["140.82.114.22", "140.82.113.22"],
+    "github.githubassets.com": ["185.199.108.215", "185.199.109.215", "185.199.110.215", "185.199.111.215"],
+    "github.io": ["185.199.108.153", "185.199.109.153", "185.199.110.153", "185.199.111.153"],
+    "raw.githubusercontent.com": ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"],
+    "avatars.githubusercontent.com": ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"],
+    "camo.githubusercontent.com": ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"],
+    "objects.githubusercontent.com": ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"],
+    "release-assets.githubusercontent.com": ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"],
+    "resources.github.com": ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"],
+    "archiveprogram.github.com": ["185.199.108.153", "185.199.109.153", "185.199.110.153", "185.199.111.153"],
+}
+
 
 # ---------------- 域名 -> 优选 IP 映射 ----------------
+def probe_443(ip: str, timeout: float = 2.0):
+    """探测 IP:443 是否可连，返回延迟(ms)；失败返回 None。"""
+    t0 = time.time()
+    try:
+        s = socket.create_connection((ip, 443), timeout=timeout)
+        s.close()
+        return (time.time() - t0) * 1000
+    except OSError:
+        return None
+
+
+def health_check(ip_map: dict, timeout: float = 2.0) -> dict:
+    """对每个域名的候选 IP 做 TCP 443 探测，按延迟升序排序；全挂则保留原列表（请求时再逐个试）。"""
+    result = {}
+    for base, ips in ip_map.items():
+        if len(ips) <= 1:
+            result[base] = ips
+            continue
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            lats = list(ex.map(lambda ip: probe_443(ip, timeout), ips))
+        alive = sorted((lat, ip) for lat, ip in zip(lats, ips) if lat is not None)
+        result[base] = [ip for _, ip in alive] or list(ips)
+    return result
+
+
 def build_ip_map() -> dict:
-    """返回 {域名: [IP,...]}，优先 ips.conf/覆盖，否则当前 DNS 解析。"""
+    """返回 {域名: [IP,...]}，优先 ips.conf/覆盖，否则当前 DNS 解析 + GitHub 官方 IP 池补充，再健康排序。"""
     overrides = hosts_accel.load_overrides()
     ip_map: dict = {}
     for d in hosts_accel.DOMAINS:
@@ -53,9 +99,17 @@ def build_ip_map() -> dict:
         if ip:
             ip_map.setdefault(d, []).append(ip)
             continue
+        seen = set()
         for ip in hosts_accel.resolve(d):
-            ip_map.setdefault(d, []).append(ip)
-    return ip_map
+            if ip not in seen:
+                ip_map.setdefault(d, []).append(ip)
+                seen.add(ip)
+        for ip in IP_POOL.get(d, []):
+            if ip not in seen:
+                ip_map.setdefault(d, []).append(ip)
+                seen.add(ip)
+    print("[i] 对候选 IP 做连通性健康检测（TCP 443）…", flush=True)
+    return health_check(ip_map)
 
 
 def match_base(domain: str, ip_map: dict):
@@ -70,10 +124,10 @@ def match_base(domain: str, ip_map: dict):
 
 
 def resolve_host(hostname: str, ip_map: dict):
-    """加速域名返回优选 IP（直连用），否则返回 None（走正常解析）。"""
+    """加速域名返回优选 IP 列表（已按健康检测排序），否则返回 None（走正常解析）。"""
     base = match_base(hostname, ip_map)
     if base and ip_map.get(base):
-        return ip_map[base][0]
+        return ip_map[base]
     return None
 
 
@@ -215,10 +269,10 @@ def run_dns(port: int, upstream: str, ip_map: dict) -> None:
                 base = match_base(qname, ip_map)
                 if base is not None:
                     ips = ip_map[base]
-                    if qtype in (1, 255) and ips:  # A / ANY
-                        rdata = socket.inet_aton(ips[0])
-                        resp = build_dns_response(data, qend, [(1, 60, rdata)])
-                        print(f"[dns] {qname} -> {ips[0]}  (加速命中 {base})")
+                    if qtype in (1, 255) and ips:  # A / ANY：返回全部健康 IP，客户端可自动回退
+                        answers = [(1, 60, socket.inet_aton(ip)) for ip in ips]
+                        resp = build_dns_response(data, qend, answers)
+                        print(f"[dns] {qname} -> {', '.join(ips)}  (加速命中 {base})")
                     else:  # AAAA 等：空应答
                         resp = build_dns_response(data, qend, [])
                 else:
@@ -271,31 +325,43 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         hostname = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        target_ip = resolve_host(hostname, self.ip_map)
-        if target_ip:
-            print(f"[proxy] {hostname}:{port} -> 直连优选IP {target_ip}")
+        target_ips = resolve_host(hostname, self.ip_map)
+        if target_ips:
+            print(f"[proxy] {hostname}:{port} -> 直连优选IP {target_ips[0]}" + (f" (+{len(target_ips)-1}备用)" if len(target_ips) > 1 else ""))
         else:
             # 非加速域名：强制解析 IPv4 直连，避免 IPv6 慢路径
             try:
-                target_ip = socket.getaddrinfo(hostname, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+                target_ips = [socket.getaddrinfo(hostname, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]]
             except OSError:
-                target_ip = None
+                target_ips = []
 
         hdrs = {k: v for k, v in self.headers.items()
                 if k.lower() not in ("proxy-connection", "connection", "keep-alive", "host", "content-length")}
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        try:
-            conn = DirectConn(hostname, port, target_ip, timeout=30) if target_ip \
-                else http.client.HTTPConnection(hostname, port, timeout=30)
-            if body:  # 空 body 不传，避免 Content-Length:0 触发上游慢路径
-                conn.request(method, path, body=body, headers=hdrs)
-            else:
-                conn.request(method, path, headers=hdrs)
-            resp = conn.getresponse()
-        except Exception as e:
-            self._error(502, f"upstream error: {e}")
+        conn = None
+        resp = None
+        last_err = None
+        for ip in (target_ips or [None]):  # 逐 IP 尝试；None = 交给系统解析
+            try:
+                conn = DirectConn(hostname, port, ip, timeout=30) if ip \
+                    else http.client.HTTPConnection(hostname, port, timeout=30)
+                if body:  # 空 body 不传，避免 Content-Length:0 触发上游慢路径
+                    conn.request(method, path, body=body, headers=hdrs)
+                else:
+                    conn.request(method, path, headers=hdrs)
+                resp = conn.getresponse()
+                break
+            except Exception as e:
+                last_err = e
+                if conn:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+        if resp is None:
+            self._error(502, f"upstream error: {last_err}")
             return
         self.send_response(resp.status, resp.reason)
         for k, v in resp.getheaders():
@@ -327,13 +393,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._error(400, "bad CONNECT target")
             return
-        target_ip = resolve_host(host, self.ip_map)
-        if target_ip:
-            print(f"[proxy] CONNECT {host}:{port} -> 直连优选IP {target_ip}")
-        try:
-            up = socket.create_connection((target_ip or host, port), timeout=10)
-        except OSError as e:
-            self._error(502, f"connect failed: {e}")
+        target_ips = resolve_host(host, self.ip_map)
+        if target_ips:
+            print(f"[proxy] CONNECT {host}:{port} -> 直连优选IP {target_ips[0]}" + (f" (+{len(target_ips)-1}备用)" if len(target_ips) > 1 else ""))
+        up = None
+        last_err = None
+        for ip in (target_ips or [None]):  # 逐 IP 尝试；None = 交给系统解析
+            try:
+                up = socket.create_connection((ip or host, port), timeout=10)
+                break
+            except OSError as e:
+                last_err = e
+        if up is None:
+            self._error(502, f"connect failed: {last_err}")
             return
         self.send_response(200, "Connection established")
         self.end_headers()
